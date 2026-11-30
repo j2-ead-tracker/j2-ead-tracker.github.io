@@ -222,7 +222,9 @@ function blockSummary(entries) {
       waiting: list.filter(isWaiting).length,
       denied: list.filter(isDenied).length,
       medianDays: median(approved.filter(hasApprovalDate).map(e => daysBetween(e.receipt_date, e.approval_date))),
-      latestApproval: approved.filter(hasApprovalDate).map(e => e.approval_date).sort().pop() || null
+      latestApproval: approved.filter(hasApprovalDate).map(e => e.approval_date).sort().pop() || null,
+      firstReceipt: list.map(e => e.receipt_date).filter(d => parseISO(d) !== null).sort()[0] || null,
+      lastReceipt: list.map(e => e.receipt_date).filter(d => parseISO(d) !== null).sort().pop() || null
     };
   }).sort((a, b) => Number(a.block) - Number(b.block));
 }
@@ -249,8 +251,54 @@ function frontOfLine(entries) {
   return { highest, highestRegular, latest };
 }
 
+// What block do people received around this date usually have?
+// Looks at up to 6 other cases received closest to the date (within 45 days).
+// Returns null when there aren't at least 3 such cases.
+function blockNear(list, receiptDate, skip) {
+  const t = parseISO(receiptDate);
+  if (t === null) return null;
+  const near = list
+    .filter(o => o !== skip && /^\d{3}$/.test(o.block) && parseISO(o.receipt_date) !== null)
+    .map(o => ({ o, gap: Math.abs(parseISO(o.receipt_date) - t) / DAY_MS }))
+    .filter(x => x.gap <= 45)
+    .sort((a, b) => a.gap - b.gap)
+    .slice(0, 6)
+    .map(x => Number(x.o.block));
+  if (near.length < 3) return null;
+  const med = median(near);
+  const spread = median(near.map(b => Math.abs(b - med)));
+  return { med, min: Math.min(...near), max: Math.max(...near), limit: Math.max(5, 3 * spread + 2) };
+}
+
+// Cases whose block doesn't fit people received around the same date (most likely a typo).
+// They are "muted": left out of the charts, tables and estimates until fixed,
+// or until more cases with a similar block and date come in.
+function findMuted(list) {
+  const muted = new Set();
+  const blocks = list.filter(e => /^\d{3}$/.test(e.block)).map(e => Number(e.block));
+  const overall = blocks.length >= 3 ? median(blocks) : null;
+  for (const e of list) {
+    if (!/^\d{3}$/.test(e.block)) continue;
+    const b = Number(e.block);
+    const near = blockNear(list, e.receipt_date, e);
+    if (near) {
+      if (Math.abs(b - near.med) > near.limit) muted.add(e);
+    } else if (overall !== null && Math.abs(b - overall) > 50) {
+      muted.add(e);  // too few cases around that date, so only catch big mistakes
+    }
+  }
+  return muted;
+}
+
+// The approved case (not expedited, if possible) that was received most recently.
+function latestApprovedReceipt(entries) {
+  const approved = entries.filter(e => isApproved(e) && parseISO(e.receipt_date) !== null);
+  const pick = list => list.reduce((best, e) => (!best || e.receipt_date > best.receipt_date ? e : best), null);
+  return pick(approved.filter(e => e.expedite !== "yes")) || pick(approved);
+}
+
 if (typeof module !== "undefined") {
-  module.exports = { parseISO, daysBetween, addDays, kaplanMeier, blockSummary, frontOfLine, median, isApproved, hasApprovalDate, isWaiting, isDenied, waitDays };
+  module.exports = { parseISO, daysBetween, addDays, kaplanMeier, blockSummary, frontOfLine, median, isApproved, hasApprovalDate, isWaiting, isDenied, waitDays, blockNear, findMuted, latestApprovedReceipt };
 }
 
 (function () {
@@ -263,9 +311,11 @@ if (typeof module !== "undefined") {
   const ROWS_DEFAULT = 5;     // no filter picked
   const ROWS_FILTERED = 10;   // at least one filter picked under "All cases"
   const BLOCK_ROWS = 5;
-  const APP_VERSION = "1.4.0";
+  const APP_VERSION = "1.5.0";
 
-  let entries = [];
+  let allEntries = [];   // everything the Sheet sends
+  let mutedSet = new Set();
+  let entries = [];      // allEntries minus muted ones: used for every chart, table and estimate
   let myBlock = null;
   let myWait = null;
   let showAllBlocks = false;
@@ -399,18 +449,24 @@ if (typeof module !== "undefined") {
     return out;
   }
 
+  function setData(list) {
+    allEntries = list;
+    mutedSet = findMuted(allEntries);
+    entries = allEntries.filter(e => !mutedSet.has(e));
+  }
+
   async function load() {
     if (DEMO) {
       $("#demoBanner").hidden = false;
-      entries = makeDemoData();
+      setData(makeDemoData());
     } else {
       try {
         const res = await fetch(`${API}?action=list&t=${Date.now()}`);
         const json = await res.json();
         if (!json.ok) throw new Error(json.error);
-        entries = (json.entries || []).map(normalize);
+        setData((json.entries || []).map(normalize));
       } catch (err) {
-        entries = [];
+        setData([]);
         $("#ticketNote").textContent = "Couldn't load cases. Refresh the page to try again.";
         renderAll(true);
         return;
@@ -427,8 +483,8 @@ if (typeof module !== "undefined") {
     const states = ["PA","PA","NY","NY","CA","CA","MA","MA","TX","NC","MD","IL","MI","OH","WA","CT","NJ","GA","FL","MN"];
     const out = [];
     for (let i = 0; i < 160; i++) {
-      const block = 330 + Math.floor(rnd() * 66);
-      const receipt = addDays("2026-08-28", Math.round((block - 381) * 1.4 + (rnd() * 4 - 2)));
+      const block = 366 + Math.floor(rnd() * 28);
+      const receipt = addDays("2026-08-28", Math.round((block - 381) * 12 + (rnd() * 12 - 6)));
       if (receipt > today) continue;
       const state = pick(states);
       const expedite = rnd() < 0.06 ? "yes" : "no";
@@ -464,6 +520,8 @@ if (typeof module !== "undefined") {
         source: rnd() < 0.2 ? "reddit" : ""
       });
     }
+    // One made-up typo (block 999 with an August date) so demo mode shows how muting works.
+    out.push({ ...out[out.length - 1], id: "demo-typo", block: "999", receipt_date: "2026-08-25", status: "fingerprints", approval_date: "", last_checked: today });
     return out;
   }
 
@@ -471,6 +529,8 @@ if (typeof module !== "undefined") {
 
   function renderAll(failed = false) {
     renderHero(failed);
+    safeRender(renderTicker);
+    renderMutedNote();
     renderShareCount();
     renderStrip();
     renderBlockBars();
@@ -487,23 +547,14 @@ if (typeof module !== "undefined") {
     const denied = entries.filter(isDenied).length;
     if (!failed) {
       // The big number is the highest approval WITHOUT an expedite, since expedited cases skip the line.
-      // If a higher block was approved through an expedite, the note says so.
+      // The line under it gives the receipt date of the approved case received most recently.
       const shownCase = highestRegular || highest;
       if (shownCase) {
         $("#ticketBlock").textContent = shownCase.block;
-        const parts = [];
-        parts.push(shownCase.approval_date ? `Approved ${fmtDate(shownCase.approval_date)}.` : "Approved (date not reported).");
-        if (shownCase.expedite === "yes") {
-          parts.push("This case was expedited. No regular approvals have been reported yet.");
-        } else if (Number(highest.block) > Number(shownCase.block)) {
-          parts.push(`Block ${highest.block} was also approved, but it was expedited, so it isn't counted here.`);
-        }
-        if (latest && latest.id !== shownCase.id) {
-          parts.push(`The most recent approval reported was ${fmtDate(latest.approval_date)}, block ${latest.block}.`);
-        } else if (latest) {
-          parts.push("This is the most recent approval reported.");
-        }
-        $("#ticketNote").textContent = parts.join(" ");
+        const lr = latestApprovedReceipt(entries);
+        $("#ticketNote").innerHTML = lr
+          ? `The latest approved case was received <strong>${esc(fmtShort(lr.receipt_date))}</strong>.${lr.expedite === "yes" ? " It was expedited." : ""}`
+          : "Approved (receipt date not reported).";
       } else {
         $("#ticketBlock").textContent = "···";
         $("#ticketNote").textContent = entries.length
@@ -515,6 +566,64 @@ if (typeof module !== "undefined") {
     $("#summaryLine").textContent = entries.length
       ? `Based on ${entries.length} reported cases: ${approved} approved (${withCard} have their card), ${waiting} still waiting${denied ? `, ${denied} denied` : ""}.`
       : "";
+  }
+
+  // Runs a render step on its own, so a problem there can't stop the rest of the page.
+  function safeRender(fn) { try { fn(); } catch (err) { console.error(err); } }
+
+  // Ticker: the latest approval and the newest case, scrolling back to back.
+  function tickerText(e, kind) {
+    const where = [CENTER_SHORT[e.service_center] && e.service_center !== "UNK" ? CENTER_SHORT[e.service_center] : "", e.state, e.country].filter(Boolean).join(", ");
+    const parts = [`Block ${esc(e.block)}`, `received ${esc(fmtShort(e.receipt_date))}`];
+    if (kind === "approval") {
+      const d = hasApprovalDate(e) ? daysBetween(e.receipt_date, e.approval_date) : null;
+      parts.push(`approved ${esc(fmtShort(e.approval_date))}${d !== null ? ` (${d} days)` : ""}`);
+      if (e.expedite === "yes") parts.push("expedited");
+    } else {
+      const st = STATUS_BY_V[e.status];
+      parts.push(esc(isApproved(e) ? (st ? st.short.toLowerCase() : "approved") : isDenied(e) ? "denied" : "still waiting"));
+    }
+    if (where) parts.push(esc(where));
+    return parts.join(", ");
+  }
+
+  function renderTicker() {
+    const box = $("#ticker");
+    if (!box) return;
+    const { latest } = frontOfLine(entries);
+    const newest = entries[entries.length - 1];
+    const items = [], said = [];
+    if (latest) {
+      items.push(`<span class="tk-item"><span class="tk-tag tk-ok">Latest approval</span>${tickerText(latest, "approval")}</span>`);
+      said.push(`Latest approval: ${tickerText(latest, "approval")}.`);
+    }
+    if (newest) {
+      items.push(`<span class="tk-item"><span class="tk-tag tk-new">Newest case</span>${tickerText(newest, "new")}</span>`);
+      said.push(`Newest case: ${tickerText(newest, "new")}.`);
+    }
+    if (!items.length) { box.hidden = true; return; }
+    box.hidden = false;
+    const set = items.join("");
+    // The same set is repeated so the loop never shows a gap, then doubled for the seamless -50% scroll.
+    const half = `<span class="tk-set">${set}<span class="tk-rep">${set}${set}</span></span>`;
+    const track = $("#tickerTrack");
+    track.innerHTML = half + half.replace('class="tk-set"', 'class="tk-set" aria-hidden="true"');
+    $("#tickerSr").innerHTML = said.join(" ");
+    requestAnimationFrame(() => {
+      const w = track.scrollWidth / 2;
+      track.style.setProperty("--tk-dur", `${Math.max(20, Math.round(w / 45))}s`);
+    });
+  }
+
+  function renderMutedNote() {
+    const note = $("#mutedNote");
+    if (!note) return;
+    const n = mutedSet.size;
+    note.hidden = !n;
+    if (n) {
+      note.innerHTML = `${n} case${n > 1 ? "s are" : " is"} set aside because the block doesn't match the receipt date. ` +
+        `If it's yours, email <a href="mailto:${esc(CONFIG.CONTACT_EMAIL || "")}">${esc(CONFIG.CONTACT_EMAIL || "us")}</a> with the right block.`;
+    }
   }
 
   function renderStrip() {
@@ -704,15 +813,12 @@ if (typeof module !== "undefined") {
     const kmR = kaplanMeier(entries, today, "receipt_date");
     const kmB = kaplanMeier(entries, today, "bio_date");
     const box = $("#kmChart");
-    const verdict = $("#kmVerdict");
     if (!kmR.n) {
       box.innerHTML = `<p class="hint">The chart appears once cases are added.</p>`;
       $("#milestones").innerHTML = "";
-      if (verdict) verdict.textContent = "";
       return;
     }
     box.innerHTML = kmSvg(kmR, kmB, myWait);
-    if (verdict) verdict.innerHTML = kmVerdict(kmR, kmB);
 
     const days = [30, 60, 90, 120, 150, 180];
     const row = (label, km, cls) => `<tr><th scope="row"><span class="sw-line ${cls}"></span>${label}</th>${
@@ -721,30 +827,6 @@ if (typeof module !== "undefined") {
       <thead><tr><th scope="col">Approved by</th>${days.map(d => `<th scope="col">Day ${d}</th>`).join("")}</tr></thead>
       <tbody>${row("After receipt", kmR, "rec")}${row("After biometrics", kmB, "bio")}</tbody>
     </table></div>`;
-  }
-
-  // Middle half of approvals: from the day 25% were approved to the day 75% were.
-  function middleHalf(km) {
-    const a = km.dayFor(0.25), b = km.dayFor(0.75);
-    return a === null || b === null ? null : { a, b, width: b - a };
-  }
-
-  function kmVerdict(kmR, kmB) {
-    const MIN = 8;  // approvals needed on each line before comparing
-    if (kmB.events < MIN || kmR.events < MIN) {
-      return `Not enough approvals with a biometrics date yet to say which date matters more (${kmB.events} so far, ${MIN} needed). Adding your biometrics date helps.`;
-    }
-    const r = middleHalf(kmR), b = middleHalf(kmB);
-    if (!r || !b) {
-      return `So far, half were approved by day ${kmR.median ?? "?"} after receipt and by day ${kmB.median ?? "?"} after biometrics. It's too early to say which date matters more.`;
-    }
-    const rText = `day ${r.a} and day ${r.b} after receipt (a ${r.width}-day window)`;
-    const bText = `day ${b.a} and day ${b.b} after biometrics (a ${b.width}-day window)`;
-    const diff = Math.abs(r.width - b.width);
-    if (diff <= 5) {
-      return `<strong>Both dates work about the same.</strong> The middle half of approvals came between ${bText}, and between ${rText}.`;
-    }
-    return b.width < r.width
   }
 
   function kmPath(km, x, y) {
@@ -830,13 +912,19 @@ if (typeof module !== "undefined") {
     $("#blockTable tbody").innerHTML = rows.length ? rows.map(r => `
       <tr${myBlock === r.block ? ' class="row-hl"' : ""}>
         <td class="b">${esc(r.block)}</td>
+        <td>${receiptRange(r)}</td>
         <td>${r.total}</td>
         <td>${r.waiting}</td>
         <td>${r.approved}</td>
         <td>${r.card}</td>
         <td>${r.medianDays ?? "—"}</td>
         <td>${fmtDate(r.latestApproval)}</td>
-      </tr>`).join("") : `<tr><td colspan="7">No blocks yet.</td></tr>`;
+      </tr>`).join("") : `<tr><td colspan="8">No blocks yet.</td></tr>`;
+  }
+
+  function receiptRange(r) {
+    if (!r.firstReceipt) return "—";
+    return r.firstReceipt === r.lastReceipt ? fmtShort(r.firstReceipt) : `${fmtShort(r.firstReceipt)} – ${fmtShort(r.lastReceipt)}`;
   }
 
   function statusPill(e) {
@@ -939,6 +1027,29 @@ if (typeof module !== "undefined") {
         ? `<p>Approvals have reached block ${esc(highest.block)}, which is at or past yours.</p>`
         : `<p>Approvals have reached block ${esc(highest.block)}. That's ${gap} block${gap > 1 ? "s" : ""} before yours.</p>`);
     }
+    const lr = latestApprovedReceipt(entries);
+    if (lr) {
+      const d = daysBetween(receipt, lr.receipt_date);
+      lines.push(d >= 0
+        ? `<p>The latest approved case was received ${fmtShort(lr.receipt_date)}${d > 0 ? `, ${d} day${d > 1 ? "s" : ""} after you` : ", the same day as you"}.</p>`
+        : `<p>The latest approved case was received ${fmtShort(lr.receipt_date)}, ${-d} day${d < -1 ? "s" : ""} before you.</p>`);
+    }
+    // Inside your own block: a block covers about 2 weeks, so the receipt date shows who is ahead of you.
+    const same = entries.filter(e => e.block === block && parseISO(e.receipt_date) !== null);
+    if (same.length) {
+      const r = blockSummary(same)[0];
+      const range = r.firstReceipt === r.lastReceipt ? fmtShort(r.firstReceipt) : `${fmtShort(r.firstReceipt)} to ${fmtShort(r.lastReceipt)}`;
+      const ahead = same.filter(e => e.receipt_date <= receipt);
+      const behind = same.filter(e => e.receipt_date > receipt);
+      const aheadOk = ahead.filter(isApproved).length, aheadWait = ahead.filter(isWaiting).length;
+      const behindOk = behind.filter(isApproved).length;
+      let t = `<p><strong>Inside block ${esc(block)}</strong> (received ${range}, ${same.length} report${same.length > 1 ? "s" : ""}): `;
+      t += ahead.length
+        ? `of the people received on or before your date, ${aheadOk} ${aheadOk === 1 ? "is" : "are"} approved and ${aheadWait} ${aheadWait === 1 ? "is" : "are"} still waiting.`
+        : "nobody received before you has reported yet.";
+      if (behindOk) t += ` ${behindOk} ${behindOk === 1 ? "person" : "people"} received after you ${behindOk === 1 ? "is" : "are"} already approved.`;
+      lines.push(t + "</p>");
+    }
     if (km.n) {
       const by = km.approvedBy(w);
       lines.push(by === null
@@ -1007,6 +1118,7 @@ if (typeof module !== "undefined") {
   let editing = null;
   let openedAt = 0;
   let dupConfirmed = false;
+  let blockConfirmed = false;
   let turnstileId = null;
 
   function showStep(id) {
@@ -1038,6 +1150,7 @@ if (typeof module !== "undefined") {
         <span class="b">Block ${esc(e.block)}</span>
         <span class="match-meta">Received ${fmtDate(e.receipt_date)}, ${esc(e.state)}, ${esc(typeName(e.app_type))}${e.country ? `, born in ${esc(e.country)}` : ""}${e.bio_date ? `, biometrics ${fmtShort(e.bio_date)}` : ""}</span><br>
         ${statusPill(e)} ${waiting && e.last_checked ? `<span class="match-meta">last checked ${fmtShort(e.last_checked)}</span>` : ""}
+        ${mutedSet.has(e) ? `<br><span class="muted-tag">Set aside: the block doesn't match the receipt date. Email ${esc(CONFIG.CONTACT_EMAIL || "us")} with the right block.</span>` : ""}
       </div>
       <div class="match-actions">
         ${waiting ? `<button class="btn btn-sm" type="button" data-checkin="${esc(e.id)}">Still waiting, checked today</button>` : ""}
@@ -1047,7 +1160,7 @@ if (typeof module !== "undefined") {
   }
 
   function findMatches(q) {
-    return entries
+    return allEntries
       .map(e => ({ e, s: scoreMatch(e, q) }))
       .filter(x => x.s >= 6)
       .sort((a, b) => b.s - a.s)
@@ -1075,6 +1188,7 @@ if (typeof module !== "undefined") {
   function openForm(m, data) {
     mode = m;
     dupConfirmed = false;
+    blockConfirmed = false;
     editing = m === "update" ? data : null;
     const form = $("#caseForm");
     form.reset();
@@ -1157,12 +1271,28 @@ if (typeof module !== "undefined") {
       return;
     }
 
+    if (mode === "create" && !blockConfirmed) {
+      const near = blockNear(entries, d.receipt_date, null);
+      if (near && Math.abs(Number(d.block) - near.med) > near.limit) {
+        const range = near.min === near.max ? `block ${String(near.min).padStart(3, "0")}` : `blocks ${String(near.min).padStart(3, "0")}–${String(near.max).padStart(3, "0")}`;
+        f.elements.block.classList.add("invalid");
+        $("#formError").innerHTML = `Most people received around ${esc(fmtShort(d.receipt_date))} are in ${range}. You entered ${esc(d.block)}. Please check the 3 numbers after IOE09.
+          <button class="btn btn-sm" type="button" id="blockFix">Let me check</button>
+          <button class="btn btn-sm btn-ghost" type="button" id="blockOk">It's correct, save it</button>`;
+        $("#formError").scrollIntoView({ block: "nearest" });
+        $("#blockFix").onclick = () => { $("#formError").textContent = ""; f.elements.block.focus(); };
+        $("#blockOk").onclick = () => { blockConfirmed = true; $("#formError").textContent = ""; f.elements.block.classList.remove("invalid"); f.requestSubmit(); };
+        return;
+      }
+    }
+
     if (mode === "create" && !dupConfirmed) {
-      const dup = entries.find(e => e.block === d.block && e.receipt_date === d.receipt_date && e.state === d.state && e.app_type === d.app_type);
+      const dup = allEntries.find(e => e.block === d.block && e.receipt_date === d.receipt_date && e.state === d.state && e.app_type === d.app_type);
       if (dup) {
         $("#formError").innerHTML = `There's already an entry with the same block, receipt date, state and type. Is it yours?
           <button class="btn btn-sm" type="button" id="dupMine">Yes, update it</button>
           <button class="btn btn-sm btn-ghost" type="button" id="dupNot">No, add mine</button>`;
+        $("#formError").scrollIntoView({ block: "nearest" });
         $("#dupMine").onclick = () => openForm("update", dup);
         $("#dupNot").onclick = () => { dupConfirmed = true; $("#formError").textContent = ""; f.requestSubmit(); };
         return;
@@ -1220,14 +1350,15 @@ if (typeof module !== "undefined") {
   function demoApply(action, p) {
     const today = todayISO();
     if (action === "create") {
-      entries.push({ ...p.data, id: `demo-new-${Date.now()}`, last_checked: today, source: "" });
+      allEntries.push({ ...p.data, id: `demo-new-${Date.now()}`, last_checked: today, source: "" });
     } else if (action === "update") {
-      const e = entries.find(x => x.id === p.id);
+      const e = allEntries.find(x => x.id === p.id);
       if (e) Object.assign(e, { ...p.data, block: e.block, receipt_date: e.receipt_date, last_checked: today });
     } else if (action === "checkin") {
-      const e = entries.find(x => x.id === p.id);
+      const e = allEntries.find(x => x.id === p.id);
       if (e) e.last_checked = today;
     }
+    setData(allEntries);
     return Promise.resolve({ ok: true });
   }
 
@@ -1236,7 +1367,7 @@ if (typeof module !== "undefined") {
       try {
         const res = await fetch(`${API}?action=list&t=${Date.now()}`);
         const json = await res.json();
-        if (json.ok) entries = (json.entries || []).map(normalize);
+        if (json.ok) setData((json.entries || []).map(normalize));
       } catch { /* keep current data */ }
     }
     renderAll();
@@ -1340,7 +1471,7 @@ if (typeof module !== "undefined") {
     $("#matchList").addEventListener("click", ev => {
       const edit = ev.target.closest("[data-edit]");
       const chk = ev.target.closest("[data-checkin]");
-      if (edit) openForm("update", entries.find(e => e.id === edit.dataset.edit));
+      if (edit) openForm("update", allEntries.find(e => e.id === edit.dataset.edit));
       if (chk) onCheckin(chk.dataset.checkin, chk);
     });
     $("#caseForm").addEventListener("submit", onSubmit);
@@ -1351,6 +1482,9 @@ if (typeof module !== "undefined") {
     }
     $$("dialog [data-close]").forEach(b => b.addEventListener("click", () => b.closest("dialog").close()));
     $$("[data-close-link]").forEach(a => a.addEventListener("click", () => dlg().close()));
+
+    const ticker = $("#ticker");
+    if (ticker) ticker.addEventListener("click", () => ticker.classList.toggle("paused"));
 
     const blockToggle = $("#blockToggle");
     if (blockToggle) blockToggle.addEventListener("click", () => { showAllBlocks = !showAllBlocks; renderBlocks(); });
