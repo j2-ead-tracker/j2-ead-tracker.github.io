@@ -270,26 +270,6 @@ function blockNear(list, receiptDate, skip) {
   return { med, min: Math.min(...near), max: Math.max(...near), limit: Math.max(5, 3 * spread + 2) };
 }
 
-// Cases whose block doesn't fit people received around the same date (most likely a typo).
-// They are "muted": left out of the charts, tables and estimates until fixed,
-// or until more cases with a similar block and date come in.
-function findMuted(list) {
-  const muted = new Set();
-  const blocks = list.filter(e => /^\d{3}$/.test(e.block)).map(e => Number(e.block));
-  const overall = blocks.length >= 3 ? median(blocks) : null;
-  for (const e of list) {
-    if (!/^\d{3}$/.test(e.block)) continue;
-    const b = Number(e.block);
-    const near = blockNear(list, e.receipt_date, e);
-    if (near) {
-      if (Math.abs(b - near.med) > near.limit) muted.add(e);
-    } else if (overall !== null && Math.abs(b - overall) > 50) {
-      muted.add(e);  // too few cases around that date, so only catch big mistakes
-    }
-  }
-  return muted;
-}
-
 // The approved case (not expedited, if possible) that was received most recently.
 function latestApprovedReceipt(entries) {
   const approved = entries.filter(e => isApproved(e) && parseISO(e.receipt_date) !== null);
@@ -298,7 +278,7 @@ function latestApprovedReceipt(entries) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { parseISO, daysBetween, addDays, kaplanMeier, blockSummary, frontOfLine, median, isApproved, hasApprovalDate, isWaiting, isDenied, waitDays, blockNear, findMuted, latestApprovedReceipt };
+  module.exports = { parseISO, daysBetween, addDays, kaplanMeier, blockSummary, frontOfLine, median, isApproved, hasApprovalDate, isWaiting, isDenied, waitDays, blockNear, latestApprovedReceipt };
 }
 
 (function () {
@@ -311,11 +291,10 @@ if (typeof module !== "undefined") {
   const ROWS_DEFAULT = 5;     // no filter picked
   const ROWS_FILTERED = 10;   // at least one filter picked under "All cases"
   const BLOCK_ROWS = 5;
-  const APP_VERSION = "1.5.0";
+  const APP_VERSION = "1.5.1";
 
   let allEntries = [];   // everything the Sheet sends
-  let mutedSet = new Set();
-  let entries = [];      // allEntries minus muted ones: used for every chart, table and estimate
+  let entries = [];      // same list, used for every chart, table and estimate
   let myBlock = null;
   let myWait = null;
   let showAllBlocks = false;
@@ -451,8 +430,7 @@ if (typeof module !== "undefined") {
 
   function setData(list) {
     allEntries = list;
-    mutedSet = findMuted(allEntries);
-    entries = allEntries.filter(e => !mutedSet.has(e));
+    entries = allEntries;
   }
 
   async function load() {
@@ -520,8 +498,6 @@ if (typeof module !== "undefined") {
         source: rnd() < 0.2 ? "reddit" : ""
       });
     }
-    // One made-up typo (block 999 with an August date) so demo mode shows how muting works.
-    out.push({ ...out[out.length - 1], id: "demo-typo", block: "999", receipt_date: "2026-08-25", status: "fingerprints", approval_date: "", last_checked: today });
     return out;
   }
 
@@ -530,7 +506,6 @@ if (typeof module !== "undefined") {
   function renderAll(failed = false) {
     renderHero(failed);
     safeRender(renderTicker);
-    renderMutedNote();
     renderShareCount();
     renderStrip();
     renderBlockBars();
@@ -613,17 +588,6 @@ if (typeof module !== "undefined") {
       const w = track.scrollWidth / 2;
       track.style.setProperty("--tk-dur", `${Math.max(20, Math.round(w / 45))}s`);
     });
-  }
-
-  function renderMutedNote() {
-    const note = $("#mutedNote");
-    if (!note) return;
-    const n = mutedSet.size;
-    note.hidden = !n;
-    if (n) {
-      note.innerHTML = `${n} case${n > 1 ? "s are" : " is"} set aside because the block doesn't match the receipt date. ` +
-        `If it's yours, email <a href="mailto:${esc(CONFIG.CONTACT_EMAIL || "")}">${esc(CONFIG.CONTACT_EMAIL || "us")}</a> with the right block.`;
-    }
   }
 
   function renderStrip() {
@@ -1150,7 +1114,6 @@ if (typeof module !== "undefined") {
         <span class="b">Block ${esc(e.block)}</span>
         <span class="match-meta">Received ${fmtDate(e.receipt_date)}, ${esc(e.state)}, ${esc(typeName(e.app_type))}${e.country ? `, born in ${esc(e.country)}` : ""}${e.bio_date ? `, biometrics ${fmtShort(e.bio_date)}` : ""}</span><br>
         ${statusPill(e)} ${waiting && e.last_checked ? `<span class="match-meta">last checked ${fmtShort(e.last_checked)}</span>` : ""}
-        ${mutedSet.has(e) ? `<br><span class="muted-tag">Set aside: the block doesn't match the receipt date. Email ${esc(CONFIG.CONTACT_EMAIL || "us")} with the right block.</span>` : ""}
       </div>
       <div class="match-actions">
         ${waiting ? `<button class="btn btn-sm" type="button" data-checkin="${esc(e.id)}">Still waiting, checked today</button>` : ""}
